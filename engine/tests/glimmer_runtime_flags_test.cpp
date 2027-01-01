@@ -186,6 +186,8 @@ void test_defaults() {
     assert(!f.batch_sync_consolidate);
     assert(!f.vision_gpu_fast);
     assert(!f.vision_gpu_resident);
+    assert(!f.vision_gpu_dynamic_offload);
+    assert(f.vision_gpu_device == -1);
     assert(f.vision_fast_mode() == VisionFastMode::Off);
 
     // Volta sm_70 defaults
@@ -229,6 +231,8 @@ void test_all_env_vars_parsed() {
         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
         {"GLIMMER_VISION_GPU_FAST", "true"},
         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
+        {"GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD", "1"},
+        {"GLIMMER_VISION_GPU_DEVICE", "1"},
         {"GLIMMER_PACK_Q4K", "false"},
         {"GLIMMER_TILES70", "0"},
         {"GLIMMER_V70_BLOCKS", "160"},
@@ -269,6 +273,8 @@ void test_all_env_vars_parsed() {
     assert(f.batch_sync_consolidate);
     assert(f.vision_gpu_fast);
     assert(f.vision_gpu_resident);
+    assert(f.vision_gpu_dynamic_offload);
+    assert(f.vision_gpu_device == 1);
     assert(f.vision_fast_mode() == VisionFastMode::Resident);
 
     assert(!f.pack_q4k);

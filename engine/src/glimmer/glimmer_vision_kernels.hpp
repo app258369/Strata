@@ -18,6 +18,8 @@ enum class SimdLevel : int {
 #if defined(__x86_64__) || defined(_M_X64)
 
 // --- AVX2 + FMA + F16C kernels (compiled in glimmer_vision_avx2.cpp) ---
+bool stage_q8_0_row_avx2(const uint8_t* src, uint16_t* dst, size_t blocks) noexcept;
+
 // MR = 6, NR = 16
 void gemm_ukernel_6x16_avx2(int kb,
                             const float* ap,

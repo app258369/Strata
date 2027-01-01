@@ -1,3 +1,68 @@
+# Muse-Glimmer 1.5 30B — Stream2Slot CUDA Vision
+
+> A Strata source fork focused on **Muse-Glimmer 1.5 30B**. Based on Strata
+> v0.2.48 / engine 0.1.100; not an official Strata release and not a
+> general-purpose optimization for every vision model.
+
+![Three-run 1024-token comparison: CPU 47.72 s; Stream2Slot 4.554 s, 141 MiB transient layer-weight slots and 0 MiB persistent vision weights; dynamic resident path 7.495 s with 3661 MiB persistent vision state](assets/stream2slot-latency.svg)
+
+## Results at a glance
+
+- **10.48× faster image encoding than CPU** in the controlled 896×896,
+  1024-vision-token Muse-Glimmer test: 47.720 s CPU vs **4.554 s Stream2Slot**
+  (three-run means).
+- **Small-card advantage:** Stream2Slot uses about **141 MiB transient** for
+  two reusable layer-weight slots and keeps **0 MiB of vision weights resident**
+  after encoding. This is not the total peak: image activations/scratch and the
+  model itself need additional VRAM.
+- Whole selected-GPU usage peaked at 5,686 MiB with Stream2Slot, leaving
+  2,339 MiB free in this test. The separate resident-plus-dynamic-lending
+  experiment used 3,661 MiB of persistent vision state, peaked at 7,526 MiB and
+  left 499 MiB free; it was slower at 7.495 s including lending/restoration.
+- A later fork-only Q8_0/AVX2 encoder run measured 1.985 s with CPU cosine
+  similarity 0.995624. This was not a same-session CPU-vs-optimized A/B test;
+  see the [full benchmark notes](docs/MUSE_GLIMMER_STREAM2SLOT_SHOWCASE.md).
+
+## What this fork integrates
+
+- Upstream **Stream2Slot** two-buffer CUDA vision path (the original feature
+  was already in Strata; this fork does not claim authorship).
+- Muse-Glimmer Q8_0 weight staging with per-block scale decoding and guarded
+  AVX2 staging.
+- CUDA 32×32 Window Attention schedule aligned with the CPU vision path.
+- Explicit process-visible CUDA device selection for multi-GPU setups. On a
+  single GPU, omit `GLIMMER_VISION_GPU_DEVICE`; ordinal `1` is not a universal
+  default and can fail if only one CUDA device is visible.
+- Experimental, opt-in dynamic model-weight lending for resident vision. It
+  solves a capacity case, not a speed case; it is slower in the measured setup.
+
+## Use this source
+
+The integrated code is on
+[`feature/muse-glimmer-stream2slot2`](https://github.com/app258369/Strata/tree/feature/muse-glimmer-stream2slot2).
+Until that branch is merged into `main`, download/clone that branch to get the
+patched source; the fork's default `main` remains upstream-only. After merge,
+direct downloads from `main` will include the integration.
+
+- [Full showcase, limitations, provenance and benchmark setup](docs/MUSE_GLIMMER_STREAM2SLOT_SHOWCASE.md)
+- [Windows CUDA build and runtime setup](docs/INSTALL_MUSE_GLIMMER_WINDOWS.md)
+- [v0.2.48 integration validation](docs/INTEGRATION_VALIDATION.md)
+- [Coding-agent handoff for other Strata versions](docs/STREAM2SLOT_AGENT_GUIDE.md)
+- [Pinned v0.2.48 integration patch](patches/muse-glimmer-v0.2.48-integration.patch)
+
+The tested workload used Muse-Glimmer 1.5 30B IQ3_S RCO, a Q4_K DFlash draft,
+and a Q8_0 `mmproj` on two RTX 3060 Ti 8 GiB cards with CUDA 13. Results are
+hardware- and configuration-specific; the source does not bundle model weights
+or a prebuilt engine.
+
+---
+
+## Original Strata project overview
+
+The upstream Strata README follows. The model-family documentation, install
+paths and project links below describe Strata generally; this fork's measured
+Glimmer changes are scoped as listed above.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

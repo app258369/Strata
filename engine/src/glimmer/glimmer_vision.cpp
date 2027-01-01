@@ -1191,6 +1191,33 @@ inline bool env_flag_enabled(const char* name) noexcept {
 
 } // namespace
 
+bool vision_detail::stage_q8_0_bf16(const TensorView& t, uint16_t* dst) noexcept {
+    if (!t.data || !dst || t.type != 8 || t.n_in <= 0 || t.n_out <= 0 || t.n_in % 32 != 0) return false;
+    const size_t blocks = static_cast<size_t>(t.n_in) / 32;
+    if (t.row_bytes < blocks * 34) return false;
+#if defined(__x86_64__) || defined(_M_X64)
+    const bool use_avx2 = active_simd_level() >= SimdLevel::Avx2;
+#endif
+    for (int row = 0; row < t.n_out; ++row) {
+        const auto* src = t.data + static_cast<size_t>(row) * t.row_bytes;
+        auto* out = dst + static_cast<size_t>(row) * t.n_in;
+#if defined(__x86_64__) || defined(_M_X64)
+        if (use_avx2) {
+            if (!vision_cpu::stage_q8_0_row_avx2(src, out, blocks)) return false;
+            continue;
+        }
+#endif
+        for (size_t b = 0; b < blocks; ++b) {
+            const auto* block = src + b * 34;
+            if ((rd_u16_le(block) & 0x7c00u) == 0x7c00u) return false;
+            float values[32];
+            if (!dequant_row(8, block, values, 32)) return false;
+            for (int i = 0; i < 32; ++i) out[b * 32 + i] = f32_to_bf16_rne(values[i]);
+        }
+    }
+    return true;
+}
+
 struct GlimmerVision::Impl {
     GgufReader reader;
     mutable std::vector<std::vector<uint8_t>> owned_bufs;
@@ -1825,8 +1852,20 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         vision_detail::GpuResult gres;
         {
             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
-            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+            const bool release_resident_after_encode =
+                mode == VisionGpuMode::Resident &&
+                (env_flag_enabled("GLIMMER_VISION_GPU_RELEASE_AFTER_ENCODE") ||
+                 env_flag_enabled("GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD"));
+            const bool encoded = vision_detail::cuda_vision_encode(
+                mv, x.data(), grid_w, grid_h, mode, gpu_device_,
+                trace != nullptr, impl_->gpu_state, gres, err);
+            if (release_resident_after_encode) {
+                impl_->gpu_state.reset();
+                std::fprintf(stderr,
+                             "[glimmer] vision_gpu resident state released after encode (device=%d)\n",
+                             gpu_device_);
+            }
+            if (!encoded) {
                 return false;
             }
         }
@@ -2166,7 +2205,7 @@ bool cuda_vision_available() noexcept {
     return false;
 }
 
-bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, bool,
+bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, int, bool,
                         CudaVisionStatePtr&, GpuResult&, std::string& err) {
     err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
     return false;

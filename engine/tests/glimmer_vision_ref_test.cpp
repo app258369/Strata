@@ -8,6 +8,7 @@
 //   glimmer_vision_ref_test --dump-ref <dir>    # also dump mmproj.gguf, input.bmp, and *.f32 refs
 
 #include "glimmer_vision.hpp"
+#include "glimmer_host_dequant.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -353,9 +354,40 @@ void build_synthetic_mmproj(const SynthSpec& s, const fs::path& gguf_path, Rng& 
     b.write_to(gguf_path, 32);
 }
 
+static void check_q8_staging() {
+    using namespace strata::glimmer;
+    // Two blocks per row, then four bytes of padding. Include signed extremes
+    // and non-power-of-two scales so we exercise BF16 rounding as well.
+    uint8_t src[144]{};
+    const uint16_t scales[] = {0x3c00, 0xb957, 0x0000, 0x0003};
+    for (int b = 0; b < 4; ++b) {
+        auto* block = src + (b / 2) * 72 + (b % 2) * 34;
+        std::memcpy(block, scales + b, 2);
+        for (int i = 0; i < 32; ++i) block[2 + i] = static_cast<uint8_t>(127 + i * 17);
+        block[3] = 128;
+    }
+    vision_detail::TensorView t{src, 8, 64, 2, 72};
+    uint16_t got[128]{};
+    assert(vision_detail::stage_q8_0_bf16(t, got));
+    for (int row = 0; row < 2; ++row) {
+        float ref[64];
+        assert(dequant_row(8, src + row * 72, ref, 64));
+        for (int i = 0; i < 64; ++i) assert(got[row * 64 + i] == strata::glimmer::f32_to_bf16_rne(ref[i]));
+    }
+    t.n_in = 63;
+    assert(!vision_detail::stage_q8_0_bf16(t, got));
+    t.n_in = 64;
+    t.row_bytes = 67;
+    assert(!vision_detail::stage_q8_0_bf16(t, got));
+    t.row_bytes = 72;
+    src[35] = 0x7c;
+    assert(!vision_detail::stage_q8_0_bf16(t, got));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    check_q8_staging();
     fs::path dump_dir;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-ref") == 0 && i + 1 < argc) {

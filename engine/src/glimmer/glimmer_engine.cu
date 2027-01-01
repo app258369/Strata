@@ -1444,6 +1444,14 @@ struct GlimmerEngine::Impl {
     GlimmerEngineOptions options;
     GlimmerRuntimeFlags flags;
     GlimmerModelData model;
+    struct VisionWeightBacking {
+        GpuMatrix* matrix = nullptr;
+        std::vector<uint8_t> host_bytes;
+        std::vector<uint8_t> host_repack_bytes;
+        int repack_priority = 0;
+        bool evicted = false;
+    };
+    std::vector<VisionWeightBacking> vision_weight_backing;
     EngineRuntimeInfo rt_info;
 
     int max_ctx = 4096;
@@ -2496,13 +2504,16 @@ struct GlimmerEngine::Impl {
             const bool vision_gpu_fast = vision_gpu && flags.vision_gpu_fast;
             vision->set_use_gpu(vision_gpu);
             vision->set_gpu_options(vision_gpu_fast, flags.vision_gpu_resident);
+            vision->set_gpu_device(flags.vision_gpu_device);
             const char* vision_label = !vision_gpu ? "CPU/RAM (0 VRAM)"
-                                     : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
-                                     : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
-                                     : "GPU (cuBLAS BF16, stream-2slot)";
-            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
-                         vision_label,
-                         mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
+                                      : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
+                                      : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
+                                      : "GPU (cuBLAS BF16, stream-2slot)";
+            const std::string device_label = flags.vision_gpu_device >= 0
+                ? " device=" + std::to_string(flags.vision_gpu_device) : "";
+            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s%s: %s (image_size=%d, proj_dim=%d)\n",
+                          vision_label, device_label.c_str(),
+                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
             if (!opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
                 const uint64_t ident = NcImageDiskCache::identity(
                     mmproj_path, vision->image_size(), 16, 2, vision->proj_dim());
@@ -3853,6 +3864,151 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Automatic Lossless VRAM-Headroom IQ* -> R4 TC-Tile Repacking & Dynamic Eviction ----
+
+    void refresh_vision_weight_aliases(GpuMatrix* matrix, void* ptr) {
+        for (auto& lw : model.layers) {
+            if (&lw.wkv == matrix) {
+                lw.wk.d_ptr = ptr;
+                lw.wv.d_ptr = ptr ? static_cast<uint8_t*>(ptr) + lw.wk.bytes : nullptr;
+            }
+        }
+        for (auto& lw : model.tp_peer_layers) {
+            if (&lw.wkv == matrix) {
+                lw.wk.d_ptr = ptr;
+                lw.wv.d_ptr = ptr ? static_cast<uint8_t*>(ptr) + lw.wk.bytes : nullptr;
+            }
+        }
+        if (matrix == &model.output_weight && !model.output_weight_draft.owns_mem) {
+            model.output_weight_draft.d_ptr = ptr;
+        }
+    }
+
+    void initialize_vision_weight_backing(int dev) {
+        if (!vision_weight_backing.empty()) return;
+        const double t0 = now_sec();
+        std::vector<GpuMatrix*> candidates;
+        auto add = [&](GpuMatrix& m) {
+            if (m.device == dev && m.d_ptr && m.owns_mem &&
+                !m.d_nvfp4_fp4 && !m.d_nvfp4_sf && !m.nvfp4_prepacked && m.bytes > 0) {
+                candidates.push_back(&m);
+            }
+        };
+        for (auto& lw : model.layers) {
+            add(lw.wq); add(lw.wkv); add(lw.wgate); add(lw.wo);
+            add(lw.wffn_gate); add(lw.wffn_up); add(lw.wffn_down);
+        }
+        for (auto& lw : model.tp_peer_layers) {
+            add(lw.wq); add(lw.wkv); add(lw.wgate); add(lw.wo);
+            add(lw.wffn_gate); add(lw.wffn_up); add(lw.wffn_down);
+        }
+        add(model.output_weight);
+        std::sort(candidates.begin(), candidates.end(), [](const GpuMatrix* a, const GpuMatrix* b) {
+            return a->bytes > b->bytes;
+        });
+
+        constexpr size_t kTargetBytes = 3ull * 1024ull * 1024ull * 1024ull;
+        size_t backed_bytes = 0;
+        for (GpuMatrix* m : candidates) {
+            if (backed_bytes >= kTargetBytes) break;
+            VisionWeightBacking b;
+            b.matrix = m;
+            try {
+                b.host_bytes.resize(m->bytes);
+                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(b.host_bytes.data(), m->d_ptr, m->bytes, cudaMemcpyDeviceToHost));
+            } catch (...) {
+                break;
+            }
+            if (m->d_repack) {
+                try {
+                    b.host_repack_bytes.resize(m->repack_bytes);
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(b.host_repack_bytes.data(), m->d_repack,
+                                                  m->repack_bytes, cudaMemcpyDeviceToHost));
+                    for (const auto& entry : repacked_entries) {
+                        if (entry.mat == m) {
+                            b.repack_priority = entry.priority;
+                            break;
+                        }
+                    }
+                } catch (...) {
+                    break;
+                }
+            }
+            backed_bytes += m->bytes + b.host_repack_bytes.size();
+            vision_weight_backing.push_back(std::move(b));
+        }
+        std::fprintf(stderr, "[glimmer] vision weight backing: %.1f MiB host-backed on GPU %d in %.1f ms\n",
+                     static_cast<double>(backed_bytes) / (1024.0 * 1024.0), dev, (now_sec() - t0) * 1000.0);
+    }
+
+    size_t evict_vision_weights(int dev) {
+        const double t0 = now_sec();
+        initialize_vision_weight_backing(dev);
+        invalidate_target_cuda_graphs();
+        size_t freed = 0;
+        for (auto& b : vision_weight_backing) {
+            if (b.evicted || !b.matrix || b.matrix->device != dev || !b.matrix->d_ptr) continue;
+            model.release_gpu_alloc(dev, b.matrix->d_ptr, b.matrix->bytes);
+            b.matrix->d_ptr = nullptr;
+            refresh_vision_weight_aliases(b.matrix, nullptr);
+            if (b.matrix->d_repack) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                GLIMMER_CUDA_CHECK(cudaFree(b.matrix->d_repack));
+                if (ws[dev].alloc_bytes >= b.matrix->repack_bytes) ws[dev].alloc_bytes -= b.matrix->repack_bytes;
+                else ws[dev].alloc_bytes = 0;
+                const auto entry = std::find_if(repacked_entries.begin(), repacked_entries.end(),
+                                                [&](const RepackedEntry& e) { return e.mat == b.matrix; });
+                if (entry != repacked_entries.end()) repacked_entries.erase(entry);
+                b.matrix->d_repack = nullptr;
+            }
+            b.evicted = true;
+            freed += b.matrix->bytes + b.host_repack_bytes.size();
+        }
+        std::fprintf(stderr, "[glimmer] vision weight lending: evicted %.1f MiB of GPU %d model weights in %.1f ms\n",
+                     static_cast<double>(freed) / (1024.0 * 1024.0), dev, (now_sec() - t0) * 1000.0);
+        return freed;
+    }
+
+    bool restore_vision_weights(std::string& err) {
+        const double t0 = now_sec();
+        size_t restored_bytes = 0;
+        for (auto& b : vision_weight_backing) {
+            if (!b.evicted || !b.matrix) continue;
+            try {
+                void* repack = nullptr;
+                if (!b.host_repack_bytes.empty()) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(b.matrix->device));
+                    GLIMMER_CUDA_CHECK(cudaMalloc(&repack, b.host_repack_bytes.size()));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy(repack, b.host_repack_bytes.data(), b.host_repack_bytes.size(),
+                                                  cudaMemcpyHostToDevice));
+                }
+                b.matrix->d_ptr = model.gpu_alloc_upload(b.matrix->device, b.host_bytes.data(), b.host_bytes.size());
+                refresh_vision_weight_aliases(b.matrix, b.matrix->d_ptr);
+                if (repack) {
+                    b.matrix->d_repack = repack;
+                    ws[b.matrix->device].alloc_bytes += b.host_repack_bytes.size();
+                    repacked_entries.push_back(RepackedEntry{b.matrix, b.matrix->device, b.repack_priority,
+                                                              b.host_repack_bytes.size()});
+                }
+                restored_bytes += b.matrix->bytes + b.host_repack_bytes.size();
+                b.evicted = false;
+            } catch (const std::exception& ex) {
+                err = std::string("vision weight restore failed: ") + ex.what();
+                return false;
+            }
+        }
+        std::stable_sort(repacked_entries.begin(), repacked_entries.end(),
+                         [](const RepackedEntry& a, const RepackedEntry& b) {
+                             return a.priority > b.priority;
+                         });
+        invalidate_target_cuda_graphs();
+        if (restored_bytes > 0) {
+            std::fprintf(stderr, "[glimmer] vision weight lending: restored %.1f MiB to GPU weights in %.1f ms\n",
+                         static_cast<double>(restored_bytes) / (1024.0 * 1024.0), (now_sec() - t0) * 1000.0);
+        }
+        return true;
+    }
 
     void invalidate_target_cuda_graphs() {
         for (int d = 0; d < model.num_gpus; ++d) {
@@ -9416,8 +9572,31 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
             return true;
         }
     }
+    const bool dynamic_vision_offload =
+        impl_->flags.vision_gpu_dynamic_offload &&
+        impl_->flags.vision_gpu_fast &&
+        impl_->flags.vision_gpu_resident &&
+        impl_->flags.vision_gpu_device >= 0 &&
+        impl_->flags.vision_gpu_device < impl_->model.num_gpus;
+    if (dynamic_vision_offload) {
+        impl_->evict_vision_weights(impl_->flags.vision_gpu_device);
+    }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel)) return false;
+    bool encoded = false;
+    try {
+        encoded = impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+    }
+    if (dynamic_vision_offload) {
+        std::string restore_err;
+        if (!impl_->restore_vision_weights(restore_err)) {
+            if (!err.empty()) err += "; ";
+            err += restore_err;
+            return false;
+        }
+    }
+    if (!encoded) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);

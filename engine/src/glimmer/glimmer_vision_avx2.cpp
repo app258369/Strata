@@ -95,6 +95,27 @@ inline __m256 exp256_ps(__m256 x) noexcept {
 
 } // namespace
 
+bool stage_q8_0_row_avx2(const uint8_t* src, uint16_t* dst, size_t blocks) noexcept {
+    for (size_t b = 0; b < blocks; ++b, src += 34, dst += 32) {
+        uint16_t scale;
+        std::memcpy(&scale, src, sizeof(scale));
+        if ((scale & 0x7c00u) == 0x7c00u) return false;
+        const __m256 d = _mm256_cvtph_ps(_mm_set1_epi16(static_cast<short>(scale)));
+        for (int i = 0; i < 32; i += 8) {
+            const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 2 + i));
+            const auto q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+            const auto bits = _mm256_castps_si256(_mm256_mul_ps(d, q));
+            // BF16 round-to-nearest-even. Finite FP16 scales times int8 fit in FP32.
+            const auto odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+            const auto bias = _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd);
+            const auto hi = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
+            const auto packed = _mm_packus_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), packed);
+        }
+    }
+    return true;
+}
+
 void gemm_ukernel_6x16_avx2(int kb,
                             const float* ap,
                             const float* bp,

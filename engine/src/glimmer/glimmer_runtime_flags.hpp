@@ -292,6 +292,8 @@ struct GlimmerRuntimeFlags {
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
+    bool vision_gpu_dynamic_offload = false; // GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD
+    int vision_gpu_device = -1;            // GLIMMER_VISION_GPU_DEVICE (-1 = current/default)
 
     // ---- Volta sm_70 packing flags ----
     bool pack_q4k = true;                       // GLIMMER_PACK_Q4K
@@ -430,6 +432,11 @@ struct GlimmerRuntimeFlags {
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
+        f.vision_gpu_dynamic_offload = parse_env_bool(lookup("GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD"), false);
+        int vision_device = 0;
+        if (parse_env_int_clamped_opt(lookup("GLIMMER_VISION_GPU_DEVICE"), 0, 63, vision_device)) {
+            f.vision_gpu_device = vision_device;
+        }
 
         // Volta sm_70 packing flags
         f.pack_q4k = parse_env_bool(lookup("GLIMMER_PACK_Q4K"), true);
