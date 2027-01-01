@@ -38,16 +38,20 @@
 
 ## Use this source
 
-The integrated code is on
-[`feature/muse-glimmer-stream2slot2`](https://github.com/app258369/Strata/tree/feature/muse-glimmer-stream2slot2).
-Until that branch is merged into `main`, download/clone that branch to get the
-patched source; the fork's default `main` remains upstream-only. After merge,
-direct downloads from `main` will include the integration.
+The Muse-Glimmer integration has been merged into this fork's **`main`**
+branch. Clone this repository normally or download the `main` branch to get
+the integrated source.
+
+### Have a coding agent implement or adapt this in another checkout?
+
+Give the [coding-agent implementation and porting guide](docs/STREAM2SLOT_AGENT_GUIDE.md)
+to your agent **together with the target repository**. It tells the agent to
+inspect the target first, reuse any existing Stream2Slot path, and make only
+the smallest needed changes.
 
 - [Full showcase, limitations, provenance and benchmark setup](docs/MUSE_GLIMMER_STREAM2SLOT_SHOWCASE.md)
 - [Windows CUDA build and runtime setup](docs/INSTALL_MUSE_GLIMMER_WINDOWS.md)
 - [v0.2.48 integration validation](docs/INTEGRATION_VALIDATION.md)
-- [Coding-agent handoff for other Strata versions](docs/STREAM2SLOT_AGENT_GUIDE.md)
 - [Pinned v0.2.48 integration patch](patches/muse-glimmer-v0.2.48-integration.patch)
 
 The tested workload used Muse-Glimmer 1.5 30B IQ3_S RCO, a Q4_K DFlash draft,
