@@ -1,0 +1,10 @@
+round,mode,vision_encode_ms,total_path_ms,vision_weights_or_state_mib,peak_selected_gpu_mib,min_free_selected_gpu_mib
+1,CPU,48530.00,48530.00,0,5028,2997
+2,Stream2Slot,4569.06,4569.06,141.0,5686,2339
+3,DynamicLendingResident,6461.84,7498.04,3661.4,7526,499
+4,DynamicLendingResident,6460.57,7500.37,3661.4,7526,499
+5,Stream2Slot,4534.77,4534.77,141.0,5644,2381
+6,CPU,47170.00,47170.00,0,5028,2997
+7,CPU,47460.00,47460.00,0,5028,2997
+8,DynamicLendingResident,6452.54,7485.84,3661.4,7526,499
+9,Stream2Slot,4557.23,4557.23,141.0,5644,2381

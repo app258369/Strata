@@ -55,6 +55,8 @@ struct TensorView {
     std::size_t row_bytes = 0;
 };
 
+bool stage_q8_0_bf16(const TensorView& t, uint16_t* dst) noexcept;
+
 struct LayerView {
     const float* ln1_w = nullptr;
     const float* ln1_b = nullptr;
@@ -108,7 +110,7 @@ using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDelet
 
 bool cuda_vision_available() noexcept;
 bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
-                        VisionGpuMode mode, bool capture_trace,
+                        VisionGpuMode mode, int device, bool capture_trace,
                         CudaVisionStatePtr& state, GpuResult& out, std::string& err);
 
 } // namespace vision_detail
@@ -123,6 +125,7 @@ public:
     bool use_gpu() const { return use_gpu_; }
     void set_gpu_mode(VisionGpuMode mode);
     void set_gpu_options(bool enabled, bool resident = false);
+    void set_gpu_device(int device) { gpu_device_ = device; }
     VisionGpuMode gpu_mode() const { return gpu_mode_; }
     bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
     bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
@@ -160,6 +163,7 @@ private:
     bool use_gpu_ = false;
     bool gpu_opt_explicit_ = false;
     VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
+    int gpu_device_ = -1;
     int proj_dim_ = 0;
     int image_size_ = 896;
     int patch_size_ = 14;

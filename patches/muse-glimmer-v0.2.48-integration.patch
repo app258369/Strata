@@ -1,0 +1,692 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 599bc26..2cd632d 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1444,6 +1444,14 @@ struct GlimmerEngine::Impl {
+     GlimmerEngineOptions options;
+     GlimmerRuntimeFlags flags;
+     GlimmerModelData model;
++    struct VisionWeightBacking {
++        GpuMatrix* matrix = nullptr;
++        std::vector<uint8_t> host_bytes;
++        std::vector<uint8_t> host_repack_bytes;
++        int repack_priority = 0;
++        bool evicted = false;
++    };
++    std::vector<VisionWeightBacking> vision_weight_backing;
+     EngineRuntimeInfo rt_info;
+ 
+     int max_ctx = 4096;
+@@ -2496,13 +2504,16 @@ struct GlimmerEngine::Impl {
+             const bool vision_gpu_fast = vision_gpu && flags.vision_gpu_fast;
+             vision->set_use_gpu(vision_gpu);
+             vision->set_gpu_options(vision_gpu_fast, flags.vision_gpu_resident);
++            vision->set_gpu_device(flags.vision_gpu_device);
+             const char* vision_label = !vision_gpu ? "CPU/RAM (0 VRAM)"
+-                                     : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
+-                                     : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
+-                                     : "GPU (cuBLAS BF16, stream-2slot)";
+-            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s: %s (image_size=%d, proj_dim=%d)\n",
+-                         vision_label,
+-                         mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
++                                      : !vision_gpu_fast ? "GPU (zero-cuBLAS BF16, CPU fallback)"
++                                      : flags.vision_gpu_resident ? "GPU (cuBLAS BF16, resident)"
++                                      : "GPU (cuBLAS BF16, stream-2slot)";
++            const std::string device_label = flags.vision_gpu_device >= 0
++                ? " device=" + std::to_string(flags.vision_gpu_device) : "";
++            std::fprintf(stderr, "[glimmer] vision mmproj loaded on %s%s: %s (image_size=%d, proj_dim=%d)\n",
++                          vision_label, device_label.c_str(),
++                          mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
+             if (!opts.image_cache_dir.empty() && opts.image_cache_disk_mib > 0) {
+                 const uint64_t ident = NcImageDiskCache::identity(
+                     mmproj_path, vision->image_size(), 16, 2, vision->proj_dim());
+@@ -3854,6 +3865,151 @@ struct GlimmerEngine::Impl {
+ 
+     // ---- Automatic Lossless VRAM-Headroom IQ* -> R4 TC-Tile Repacking & Dynamic Eviction ----
+ 
++    void refresh_vision_weight_aliases(GpuMatrix* matrix, void* ptr) {
++        for (auto& lw : model.layers) {
++            if (&lw.wkv == matrix) {
++                lw.wk.d_ptr = ptr;
++                lw.wv.d_ptr = ptr ? static_cast<uint8_t*>(ptr) + lw.wk.bytes : nullptr;
++            }
++        }
++        for (auto& lw : model.tp_peer_layers) {
++            if (&lw.wkv == matrix) {
++                lw.wk.d_ptr = ptr;
++                lw.wv.d_ptr = ptr ? static_cast<uint8_t*>(ptr) + lw.wk.bytes : nullptr;
++            }
++        }
++        if (matrix == &model.output_weight && !model.output_weight_draft.owns_mem) {
++            model.output_weight_draft.d_ptr = ptr;
++        }
++    }
++
++    void initialize_vision_weight_backing(int dev) {
++        if (!vision_weight_backing.empty()) return;
++        const double t0 = now_sec();
++        std::vector<GpuMatrix*> candidates;
++        auto add = [&](GpuMatrix& m) {
++            if (m.device == dev && m.d_ptr && m.owns_mem &&
++                !m.d_nvfp4_fp4 && !m.d_nvfp4_sf && !m.nvfp4_prepacked && m.bytes > 0) {
++                candidates.push_back(&m);
++            }
++        };
++        for (auto& lw : model.layers) {
++            add(lw.wq); add(lw.wkv); add(lw.wgate); add(lw.wo);
++            add(lw.wffn_gate); add(lw.wffn_up); add(lw.wffn_down);
++        }
++        for (auto& lw : model.tp_peer_layers) {
++            add(lw.wq); add(lw.wkv); add(lw.wgate); add(lw.wo);
++            add(lw.wffn_gate); add(lw.wffn_up); add(lw.wffn_down);
++        }
++        add(model.output_weight);
++        std::sort(candidates.begin(), candidates.end(), [](const GpuMatrix* a, const GpuMatrix* b) {
++            return a->bytes > b->bytes;
++        });
++
++        constexpr size_t kTargetBytes = 3ull * 1024ull * 1024ull * 1024ull;
++        size_t backed_bytes = 0;
++        for (GpuMatrix* m : candidates) {
++            if (backed_bytes >= kTargetBytes) break;
++            VisionWeightBacking b;
++            b.matrix = m;
++            try {
++                b.host_bytes.resize(m->bytes);
++                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
++                GLIMMER_CUDA_CHECK(cudaMemcpy(b.host_bytes.data(), m->d_ptr, m->bytes, cudaMemcpyDeviceToHost));
++            } catch (...) {
++                break;
++            }
++            if (m->d_repack) {
++                try {
++                    b.host_repack_bytes.resize(m->repack_bytes);
++                    GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
++                    GLIMMER_CUDA_CHECK(cudaMemcpy(b.host_repack_bytes.data(), m->d_repack,
++                                                  m->repack_bytes, cudaMemcpyDeviceToHost));
++                    for (const auto& entry : repacked_entries) {
++                        if (entry.mat == m) {
++                            b.repack_priority = entry.priority;
++                            break;
++                        }
++                    }
++                } catch (...) {
++                    break;
++                }
++            }
++            backed_bytes += m->bytes + b.host_repack_bytes.size();
++            vision_weight_backing.push_back(std::move(b));
++        }
++        std::fprintf(stderr, "[glimmer] vision weight backing: %.1f MiB host-backed on GPU %d in %.1f ms\n",
++                     static_cast<double>(backed_bytes) / (1024.0 * 1024.0), dev, (now_sec() - t0) * 1000.0);
++    }
++
++    size_t evict_vision_weights(int dev) {
++        const double t0 = now_sec();
++        initialize_vision_weight_backing(dev);
++        invalidate_target_cuda_graphs();
++        size_t freed = 0;
++        for (auto& b : vision_weight_backing) {
++            if (b.evicted || !b.matrix || b.matrix->device != dev || !b.matrix->d_ptr) continue;
++            model.release_gpu_alloc(dev, b.matrix->d_ptr, b.matrix->bytes);
++            b.matrix->d_ptr = nullptr;
++            refresh_vision_weight_aliases(b.matrix, nullptr);
++            if (b.matrix->d_repack) {
++                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
++                GLIMMER_CUDA_CHECK(cudaFree(b.matrix->d_repack));
++                if (ws[dev].alloc_bytes >= b.matrix->repack_bytes) ws[dev].alloc_bytes -= b.matrix->repack_bytes;
++                else ws[dev].alloc_bytes = 0;
++                const auto entry = std::find_if(repacked_entries.begin(), repacked_entries.end(),
++                                                [&](const RepackedEntry& e) { return e.mat == b.matrix; });
++                if (entry != repacked_entries.end()) repacked_entries.erase(entry);
++                b.matrix->d_repack = nullptr;
++            }
++            b.evicted = true;
++            freed += b.matrix->bytes + b.host_repack_bytes.size();
++        }
++        std::fprintf(stderr, "[glimmer] vision weight lending: evicted %.1f MiB of GPU %d model weights in %.1f ms\n",
++                     static_cast<double>(freed) / (1024.0 * 1024.0), dev, (now_sec() - t0) * 1000.0);
++        return freed;
++    }
++
++    bool restore_vision_weights(std::string& err) {
++        const double t0 = now_sec();
++        size_t restored_bytes = 0;
++        for (auto& b : vision_weight_backing) {
++            if (!b.evicted || !b.matrix) continue;
++            try {
++                void* repack = nullptr;
++                if (!b.host_repack_bytes.empty()) {
++                    GLIMMER_CUDA_CHECK(cudaSetDevice(b.matrix->device));
++                    GLIMMER_CUDA_CHECK(cudaMalloc(&repack, b.host_repack_bytes.size()));
++                    GLIMMER_CUDA_CHECK(cudaMemcpy(repack, b.host_repack_bytes.data(), b.host_repack_bytes.size(),
++                                                  cudaMemcpyHostToDevice));
++                }
++                b.matrix->d_ptr = model.gpu_alloc_upload(b.matrix->device, b.host_bytes.data(), b.host_bytes.size());
++                refresh_vision_weight_aliases(b.matrix, b.matrix->d_ptr);
++                if (repack) {
++                    b.matrix->d_repack = repack;
++                    ws[b.matrix->device].alloc_bytes += b.host_repack_bytes.size();
++                    repacked_entries.push_back(RepackedEntry{b.matrix, b.matrix->device, b.repack_priority,
++                                                              b.host_repack_bytes.size()});
++                }
++                restored_bytes += b.matrix->bytes + b.host_repack_bytes.size();
++                b.evicted = false;
++            } catch (const std::exception& ex) {
++                err = std::string("vision weight restore failed: ") + ex.what();
++                return false;
++            }
++        }
++        std::stable_sort(repacked_entries.begin(), repacked_entries.end(),
++                         [](const RepackedEntry& a, const RepackedEntry& b) {
++                             return a.priority > b.priority;
++                         });
++        invalidate_target_cuda_graphs();
++        if (restored_bytes > 0) {
++            std::fprintf(stderr, "[glimmer] vision weight lending: restored %.1f MiB to GPU weights in %.1f ms\n",
++                         static_cast<double>(restored_bytes) / (1024.0 * 1024.0), (now_sec() - t0) * 1000.0);
++        }
++        return true;
++    }
++
+     void invalidate_target_cuda_graphs() {
+         for (int d = 0; d < model.num_gpus; ++d) {
+             cudaSetDevice(d);
+@@ -9416,8 +9572,31 @@ bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_h
+             return true;
+         }
+     }
++    const bool dynamic_vision_offload =
++        impl_->flags.vision_gpu_dynamic_offload &&
++        impl_->flags.vision_gpu_fast &&
++        impl_->flags.vision_gpu_resident &&
++        impl_->flags.vision_gpu_device >= 0 &&
++        impl_->flags.vision_gpu_device < impl_->model.num_gpus;
++    if (dynamic_vision_offload) {
++        impl_->evict_vision_weights(impl_->flags.vision_gpu_device);
++    }
+     VisionImageResult res;
+-    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel)) return false;
++    bool encoded = false;
++    try {
++        encoded = impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel);
++    } catch (const std::exception& ex) {
++        err = ex.what();
++    }
++    if (dynamic_vision_offload) {
++        std::string restore_err;
++        if (!impl_->restore_vision_weights(restore_err)) {
++            if (!err.empty()) err += "; ";
++            err += restore_err;
++            return false;
++        }
++    }
++    if (!encoded) return false;
+     if (res.proj_dim != impl_->model.cfg.n_embd) {
+         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
+               " expected " + std::to_string(impl_->model.cfg.n_embd);
+diff --git a/engine/src/glimmer/glimmer_model.hpp b/engine/src/glimmer/glimmer_model.hpp
+index bf8eba2..b4ffdf9 100644
+--- a/engine/src/glimmer/glimmer_model.hpp
++++ b/engine/src/glimmer/glimmer_model.hpp
+@@ -269,6 +269,17 @@ public:
+         }
+     }
+ 
++    void release_gpu_alloc(int dev, void* ptr, size_t bytes) {
++        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
++        const auto it = std::find(vec.begin(), vec.end(), ptr);
++        if (it == vec.end() || ptr == nullptr) return;
++        vec.erase(it);
++        if (vram_bytes[dev] >= bytes) vram_bytes[dev] -= bytes;
++        else vram_bytes[dev] = 0;
++        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
++        GLIMMER_CUDA_CHECK(cudaFree(ptr));
++    }
++
+     float probe_nvfp4_scale(const GgufReader& gm, const std::string& weight_name) const {
+         std::vector<std::string> candidates;
+         candidates.push_back(weight_name + ".scale");
+diff --git a/engine/src/glimmer/glimmer_runtime_flags.hpp b/engine/src/glimmer/glimmer_runtime_flags.hpp
+index 976fc7c..6c8e4c1 100644
+--- a/engine/src/glimmer/glimmer_runtime_flags.hpp
++++ b/engine/src/glimmer/glimmer_runtime_flags.hpp
+@@ -292,6 +292,8 @@ struct GlimmerRuntimeFlags {
+     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
+     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
+     bool vision_gpu_resident = false;     // GLIMMER_VISION_GPU_RESIDENT
++    bool vision_gpu_dynamic_offload = false; // GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD
++    int vision_gpu_device = -1;            // GLIMMER_VISION_GPU_DEVICE (-1 = current/default)
+ 
+     // ---- Volta sm_70 packing flags ----
+     bool pack_q4k = true;                       // GLIMMER_PACK_Q4K
+@@ -430,6 +432,11 @@ struct GlimmerRuntimeFlags {
+         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
+         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
+         f.vision_gpu_resident = parse_env_bool(lookup("GLIMMER_VISION_GPU_RESIDENT"), false);
++        f.vision_gpu_dynamic_offload = parse_env_bool(lookup("GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD"), false);
++        int vision_device = 0;
++        if (parse_env_int_clamped_opt(lookup("GLIMMER_VISION_GPU_DEVICE"), 0, 63, vision_device)) {
++            f.vision_gpu_device = vision_device;
++        }
+ 
+         // Volta sm_70 packing flags
+         f.pack_q4k = parse_env_bool(lookup("GLIMMER_PACK_Q4K"), true);
+diff --git a/engine/src/glimmer/glimmer_vision.cpp b/engine/src/glimmer/glimmer_vision.cpp
+index 9ba638f..2e106a5 100644
+--- a/engine/src/glimmer/glimmer_vision.cpp
++++ b/engine/src/glimmer/glimmer_vision.cpp
+@@ -1191,6 +1191,33 @@ inline bool env_flag_enabled(const char* name) noexcept {
+ 
+ } // namespace
+ 
++bool vision_detail::stage_q8_0_bf16(const TensorView& t, uint16_t* dst) noexcept {
++    if (!t.data || !dst || t.type != 8 || t.n_in <= 0 || t.n_out <= 0 || t.n_in % 32 != 0) return false;
++    const size_t blocks = static_cast<size_t>(t.n_in) / 32;
++    if (t.row_bytes < blocks * 34) return false;
++#if defined(__x86_64__) || defined(_M_X64)
++    const bool use_avx2 = active_simd_level() >= SimdLevel::Avx2;
++#endif
++    for (int row = 0; row < t.n_out; ++row) {
++        const auto* src = t.data + static_cast<size_t>(row) * t.row_bytes;
++        auto* out = dst + static_cast<size_t>(row) * t.n_in;
++#if defined(__x86_64__) || defined(_M_X64)
++        if (use_avx2) {
++            if (!vision_cpu::stage_q8_0_row_avx2(src, out, blocks)) return false;
++            continue;
++        }
++#endif
++        for (size_t b = 0; b < blocks; ++b) {
++            const auto* block = src + b * 34;
++            if ((rd_u16_le(block) & 0x7c00u) == 0x7c00u) return false;
++            float values[32];
++            if (!dequant_row(8, block, values, 32)) return false;
++            for (int i = 0; i < 32; ++i) out[b * 32 + i] = f32_to_bf16_rne(values[i]);
++        }
++    }
++    return true;
++}
++
+ struct GlimmerVision::Impl {
+     GgufReader reader;
+     mutable std::vector<std::vector<uint8_t>> owned_bufs;
+@@ -1825,8 +1852,20 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         vision_detail::GpuResult gres;
+         {
+             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+-            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
+-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
++            const bool release_resident_after_encode =
++                mode == VisionGpuMode::Resident &&
++                (env_flag_enabled("GLIMMER_VISION_GPU_RELEASE_AFTER_ENCODE") ||
++                 env_flag_enabled("GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD"));
++            const bool encoded = vision_detail::cuda_vision_encode(
++                mv, x.data(), grid_w, grid_h, mode, gpu_device_,
++                trace != nullptr, impl_->gpu_state, gres, err);
++            if (release_resident_after_encode) {
++                impl_->gpu_state.reset();
++                std::fprintf(stderr,
++                             "[glimmer] vision_gpu resident state released after encode (device=%d)\n",
++                             gpu_device_);
++            }
++            if (!encoded) {
+                 return false;
+             }
+         }
+@@ -2166,7 +2205,7 @@ bool cuda_vision_available() noexcept {
+     return false;
+ }
+ 
+-bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, bool,
++bool cuda_vision_encode(const ModelView&, const float*, int, int, VisionGpuMode, int, bool,
+                         CudaVisionStatePtr&, GpuResult&, std::string& err) {
+     err = "GLIMMER_VISION_GPU_FAST requested but CUDA BF16 vision backend is not compiled in this build";
+     return false;
+diff --git a/engine/src/glimmer/glimmer_vision.hpp b/engine/src/glimmer/glimmer_vision.hpp
+index e91ad07..36ef00c 100644
+--- a/engine/src/glimmer/glimmer_vision.hpp
++++ b/engine/src/glimmer/glimmer_vision.hpp
+@@ -55,6 +55,8 @@ struct TensorView {
+     std::size_t row_bytes = 0;
+ };
+ 
++bool stage_q8_0_bf16(const TensorView& t, uint16_t* dst) noexcept;
++
+ struct LayerView {
+     const float* ln1_w = nullptr;
+     const float* ln1_b = nullptr;
+@@ -108,7 +110,7 @@ using CudaVisionStatePtr = std::unique_ptr<CudaVisionState, CudaVisionStateDelet
+ 
+ bool cuda_vision_available() noexcept;
+ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
+-                        VisionGpuMode mode, bool capture_trace,
++                        VisionGpuMode mode, int device, bool capture_trace,
+                         CudaVisionStatePtr& state, GpuResult& out, std::string& err);
+ 
+ } // namespace vision_detail
+@@ -123,6 +125,7 @@ public:
+     bool use_gpu() const { return use_gpu_; }
+     void set_gpu_mode(VisionGpuMode mode);
+     void set_gpu_options(bool enabled, bool resident = false);
++    void set_gpu_device(int device) { gpu_device_ = device; }
+     VisionGpuMode gpu_mode() const { return gpu_mode_; }
+     bool gpu_enabled() const { return gpu_mode_ != VisionGpuMode::Off; }
+     bool gpu_resident() const { return gpu_mode_ == VisionGpuMode::Resident; }
+@@ -160,6 +163,7 @@ private:
+     bool use_gpu_ = false;
+     bool gpu_opt_explicit_ = false;
+     VisionGpuMode gpu_mode_ = VisionGpuMode::Off;
++    int gpu_device_ = -1;
+     int proj_dim_ = 0;
+     int image_size_ = 896;
+     int patch_size_ = 14;
+diff --git a/engine/src/glimmer/glimmer_vision_avx2.cpp b/engine/src/glimmer/glimmer_vision_avx2.cpp
+index 22c934c..dcb58e7 100644
+--- a/engine/src/glimmer/glimmer_vision_avx2.cpp
++++ b/engine/src/glimmer/glimmer_vision_avx2.cpp
+@@ -95,6 +95,27 @@ inline __m256 exp256_ps(__m256 x) noexcept {
+ 
+ } // namespace
+ 
++bool stage_q8_0_row_avx2(const uint8_t* src, uint16_t* dst, size_t blocks) noexcept {
++    for (size_t b = 0; b < blocks; ++b, src += 34, dst += 32) {
++        uint16_t scale;
++        std::memcpy(&scale, src, sizeof(scale));
++        if ((scale & 0x7c00u) == 0x7c00u) return false;
++        const __m256 d = _mm256_cvtph_ps(_mm_set1_epi16(static_cast<short>(scale)));
++        for (int i = 0; i < 32; i += 8) {
++            const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + 2 + i));
++            const auto q = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
++            const auto bits = _mm256_castps_si256(_mm256_mul_ps(d, q));
++            // BF16 round-to-nearest-even. Finite FP16 scales times int8 fit in FP32.
++            const auto odd = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
++            const auto bias = _mm256_add_epi32(_mm256_set1_epi32(0x7fff), odd);
++            const auto hi = _mm256_srli_epi32(_mm256_add_epi32(bits, bias), 16);
++            const auto packed = _mm_packus_epi32(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi, 1));
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), packed);
++        }
++    }
++    return true;
++}
++
+ void gemm_ukernel_6x16_avx2(int kb,
+                             const float* ap,
+                             const float* bp,
+diff --git a/engine/src/glimmer/glimmer_vision_cuda.cu b/engine/src/glimmer/glimmer_vision_cuda.cu
+index d908d5e..40d8c64 100644
+--- a/engine/src/glimmer/glimmer_vision_cuda.cu
++++ b/engine/src/glimmer/glimmer_vision_cuda.cu
+@@ -10,6 +10,7 @@
+ #include <cublas_v2.h>
+ #include <cuda_bf16.h>
+ #include <cuda_runtime.h>
++#include <math_constants.h>
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -841,7 +842,12 @@ bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, st
+         }
+         return true;
+     }
+-    err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
++    if (t.type == 8) {
++        if (stage_q8_0_bf16(t, dst)) return true;
++        err = std::string("glimmer_vision_cuda: invalid Q8_0 layout or scale for ") + label;
++        return false;
++    }
++    err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32/Q8_0 matmul weights for ") +
+           label + " (got tensor type " + std::to_string(t.type) + ")";
+     return false;
+ }
+@@ -851,8 +857,8 @@ bool validate_weight_type(const TensorView& t, const char* label, std::string& e
+         err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
+         return false;
+     }
+-    if (t.type != 30 && t.type != 0 && t.type != 1) {
+-        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
++    if (t.type != 30 && t.type != 0 && t.type != 1 && t.type != 8) {
++        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32/Q8_0 matmul weights for ") +
+               label + " (got tensor type " + std::to_string(t.type) + ")";
+         return false;
+     }
+@@ -1039,16 +1045,23 @@ __global__ void k_bias_transpose_bf16(const uint16_t* __restrict__ in,
+ }
+ 
+ // Row-wise softmax over scores [n_head * qt, T] FP32 -> probabilities BF16.
+-__global__ void k_softmax_f32_to_bf16(const float* __restrict__ scores,
++__global__ void k_softmax_f32_to_bf16(float* __restrict__ scores,
+                                       uint16_t* __restrict__ probs,
+-                                      int T) {
++                                      int T, int grid_w, int qb, int qt, bool windowed) {
+     const size_t row = static_cast<size_t>(blockIdx.x);
+-    const float* sr = scores + row * static_cast<size_t>(T);
++    float* sr = scores + row * static_cast<size_t>(T);
+     uint16_t* pr = probs + row * static_cast<size_t>(T);
+     __shared__ float s_red[256];
+ 
+-    float mx = -INFINITY;
++    // Scores are scratch. Mask before both reductions, preserving raster
++    // order for RoPE and the projector. Each head has qt rows in this chunk.
++    const int query = qb + static_cast<int>(row) % qt;
++    float mx = -CUDART_INF_F;
+     for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
++        if (windowed && ((s % grid_w) / 32 != (query % grid_w) / 32 ||
++                         (s / grid_w) / 32 != (query / grid_w) / 32)) {
++            sr[s] = -CUDART_INF_F;
++        }
+         const float val = sr[s];
+         if (val > mx) mx = val;
+     }
+@@ -1451,7 +1464,7 @@ bool ensure_resident_state(const ModelView& model, int cur_dev, const LayerOffse
+ } // namespace
+ 
+ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32, int grid_w, int grid_h,
+-                        VisionGpuMode mode, bool capture_trace,
++                        VisionGpuMode mode, int requested_device, bool capture_trace,
+                         CudaVisionStatePtr& state, GpuResult& out, std::string& err) {
+     if (mode == VisionGpuMode::Off) {
+         err = "glimmer_vision_cuda: called with VisionGpuMode::Off";
+@@ -1513,6 +1526,20 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
+     {
+         const cudaError_t e = cudaGetDevice(&cur_dev);
+         if (e != cudaSuccess) { err = cuda_err_str("cudaGetDevice", e); return false; }
++        if (requested_device >= 0 && requested_device != cur_dev) {
++            const cudaError_t se = cudaSetDevice(requested_device);
++            if (se != cudaSuccess) {
++                err = cuda_err_str("cudaSetDevice(vision)", se);
++                return false;
++            }
++        }
++    }
++    struct RestoreDevice {
++        int device;
++        ~RestoreDevice() { (void)cudaSetDevice(device); }
++    } restore{cur_dev};
++    cur_dev = requested_device >= 0 ? requested_device : cur_dev;
++    {
+         int cc_major = 0;
+         const cudaError_t ae = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev);
+         if (ae != cudaSuccess) { err = cuda_err_str("cudaDeviceGetAttribute", ae); return false; }
+@@ -1733,6 +1760,8 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
+             d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
+ 
+         const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
++        // Match the CPU encoder: every fourth layer and the final layer are global.
++        const bool windowed = (grid_w > 32 || grid_h > 32) && (l + 1) % 4 != 0 && l != L - 1;
+         for (int qb = 0; qb < T; qb += q_chunk) {
+             const int qt = std::min(q_chunk, T - qb);
+             const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
+@@ -1754,7 +1783,7 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
+                 return false;
+             }
+             k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
+-                d_s_chunk.ptr, d_p_chunk.ptr, T);
++                d_s_chunk.ptr, d_p_chunk.ptr, T, grid_w, qb, qt, windowed);
+             st = cublasGemmStridedBatchedEx(
+                 blas_h,
+                 CUBLAS_OP_N, CUBLAS_OP_N,
+diff --git a/engine/src/glimmer/glimmer_vision_kernels.hpp b/engine/src/glimmer/glimmer_vision_kernels.hpp
+index 60b6fea..1293d3a 100644
+--- a/engine/src/glimmer/glimmer_vision_kernels.hpp
++++ b/engine/src/glimmer/glimmer_vision_kernels.hpp
+@@ -18,6 +18,8 @@ enum class SimdLevel : int {
+ #if defined(__x86_64__) || defined(_M_X64)
+ 
+ // --- AVX2 + FMA + F16C kernels (compiled in glimmer_vision_avx2.cpp) ---
++bool stage_q8_0_row_avx2(const uint8_t* src, uint16_t* dst, size_t blocks) noexcept;
++
+ // MR = 6, NR = 16
+ void gemm_ukernel_6x16_avx2(int kb,
+                             const float* ap,
+diff --git a/engine/src/glimmer/tests/glimmer_unit_tests.cu b/engine/src/glimmer/tests/glimmer_unit_tests.cu
+index 3c20251..f7d2a47 100644
+--- a/engine/src/glimmer/tests/glimmer_unit_tests.cu
++++ b/engine/src/glimmer/tests/glimmer_unit_tests.cu
+@@ -4340,6 +4340,55 @@ static void test_vision_cuda_parity() {
+     std::printf("[PASS] test_vision_cuda_parity (bf16_gemm_tiled + attn_heads_kernel max_err=%.2e)\n", max_err);
+ }
+ 
++// Zero Q/K gives uniform probabilities. Only the bottom-right patch carries a
++// signal. It can reach the other three patches of its 2x2 edge window, but
++// cannot cross either window boundary until the first global layer.
++static void test_vision_cuda_windows(const cudaDeviceProp& prop) {
++    if (prop.major < 8) {
++        std::printf("[SKIP] test_vision_cuda_windows requires BF16 (sm_80+)\n");
++        return;
++    }
++    using namespace strata::glimmer::vision_detail;
++    constexpr int W = 34, H = 34, D = 32, L = 6;
++    std::vector<float> zero(4 * D * D), one(D, 1.f), eye(D * D);
++    for (int i = 0; i < D; ++i) eye[i * D + i] = 1.f;
++    const auto matrix = [](const std::vector<float>& data, int cols) {
++        return TensorView{reinterpret_cast<const uint8_t*>(data.data()), 0, cols, D, cols * sizeof(float)};
++    };
++    LayerView layer{};
++    layer.ln1_w = layer.ln2_w = one.data();
++    layer.ln1_b = layer.ln2_b = layer.q_b = layer.k_b = layer.v_b = layer.out_b =
++        layer.ffn_up_b = layer.ffn_down_b = zero.data();
++    layer.q_w = layer.k_w = layer.ffn_up_w = layer.ffn_down_w = matrix(zero, D);
++    layer.v_w = layer.out_w = matrix(eye, D);
++    std::vector<LayerView> layers(L, layer);
++    ModelView model{};
++    model.n_embd = model.n_ff = model.proj_dim = D;
++    model.n_head = model.merge_size = 2;
++    model.pre_ln_w = model.post_ln_w = one.data();
++    model.pre_ln_b = model.post_ln_b = zero.data();
++    model.mm0 = matrix(zero, 4 * D);
++    model.mm1 = model.mm2 = matrix(eye, D);
++    model.layers = layers.data();
++    std::vector<float> x(W * H * D);
++    x[(W * H - 1) * D] = 1.f;
++    for (auto mode : {VisionGpuMode::Stream2Slot, VisionGpuMode::Resident}) {
++        for (int count : {L, 2}) {
++            model.n_layers = count;
++            CudaVisionStatePtr state;
++            GpuResult out;
++            std::string err;
++            CHECK_TRUE(cuda_vision_encode(model, x.data(), W, H, mode, -1, true, state, out, err), err);
++            CHECK_TRUE(out.layer0_out[(32 * W + 32) * D] > 1.f, "edge window did not normalize locally");
++            CHECK_TRUE(out.layer0_out[(32 * W + 31) * D] == 0.f, "attention crossed an x boundary");
++            CHECK_TRUE(out.layer0_out[(31 * W + 32) * D] == 0.f, "attention crossed a y boundary");
++            // The middle trace is layer 4 of 6, or the final layer of 2.
++            CHECK_TRUE(out.mid_out[0] > 0.f, "global attention did not reach the first patch");
++        }
++    }
++    std::printf("[PASS] test_vision_cuda_windows\n");
++}
++
+ // A small random encoder: encode_tower against the single operations above with the host's steps between them.
+ static void test_vision_tower_parity() {
+     SplitMix64 rng(0x70E4ULL);
+@@ -5364,6 +5413,7 @@ int main(int argc, char** argv) {
+         };
+         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
+         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
++        run_if("test_vision_cuda_windows", [&]() { test_vision_cuda_windows(prop); });
+         run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
+         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
+         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
+diff --git a/engine/tests/glimmer_runtime_flags_test.cpp b/engine/tests/glimmer_runtime_flags_test.cpp
+index 8f1cae3..f7673a7 100644
+--- a/engine/tests/glimmer_runtime_flags_test.cpp
++++ b/engine/tests/glimmer_runtime_flags_test.cpp
+@@ -186,6 +186,8 @@ void test_defaults() {
+     assert(!f.batch_sync_consolidate);
+     assert(!f.vision_gpu_fast);
+     assert(!f.vision_gpu_resident);
++    assert(!f.vision_gpu_dynamic_offload);
++    assert(f.vision_gpu_device == -1);
+     assert(f.vision_fast_mode() == VisionFastMode::Off);
+ 
+     // Volta sm_70 defaults
+@@ -229,6 +231,8 @@ void test_all_env_vars_parsed() {
+         {"GLIMMER_BATCH_SYNC_CONSOLIDATE", "ON"},
+         {"GLIMMER_VISION_GPU_FAST", "true"},
+         {"GLIMMER_VISION_GPU_RESIDENT", "1"},
++        {"GLIMMER_VISION_GPU_DYNAMIC_OFFLOAD", "1"},
++        {"GLIMMER_VISION_GPU_DEVICE", "1"},
+         {"GLIMMER_PACK_Q4K", "false"},
+         {"GLIMMER_TILES70", "0"},
+         {"GLIMMER_V70_BLOCKS", "160"},
+@@ -269,6 +273,8 @@ void test_all_env_vars_parsed() {
+     assert(f.batch_sync_consolidate);
+     assert(f.vision_gpu_fast);
+     assert(f.vision_gpu_resident);
++    assert(f.vision_gpu_dynamic_offload);
++    assert(f.vision_gpu_device == 1);
+     assert(f.vision_fast_mode() == VisionFastMode::Resident);
+ 
+     assert(!f.pack_q4k);
+diff --git a/engine/tests/glimmer_vision_ref_test.cpp b/engine/tests/glimmer_vision_ref_test.cpp
+index 7ba55fe..55d6df8 100644
+--- a/engine/tests/glimmer_vision_ref_test.cpp
++++ b/engine/tests/glimmer_vision_ref_test.cpp
+@@ -8,6 +8,7 @@
+ //   glimmer_vision_ref_test --dump-ref <dir>    # also dump mmproj.gguf, input.bmp, and *.f32 refs
+ 
+ #include "glimmer_vision.hpp"
++#include "glimmer_host_dequant.hpp"
+ 
+ #include <cassert>
+ #include <cmath>
+@@ -353,9 +354,40 @@ void build_synthetic_mmproj(const SynthSpec& s, const fs::path& gguf_path, Rng&
+     b.write_to(gguf_path, 32);
+ }
+ 
++static void check_q8_staging() {
++    using namespace strata::glimmer;
++    // Two blocks per row, then four bytes of padding. Include signed extremes
++    // and non-power-of-two scales so we exercise BF16 rounding as well.
++    uint8_t src[144]{};
++    const uint16_t scales[] = {0x3c00, 0xb957, 0x0000, 0x0003};
++    for (int b = 0; b < 4; ++b) {
++        auto* block = src + (b / 2) * 72 + (b % 2) * 34;
++        std::memcpy(block, scales + b, 2);
++        for (int i = 0; i < 32; ++i) block[2 + i] = static_cast<uint8_t>(127 + i * 17);
++        block[3] = 128;
++    }
++    vision_detail::TensorView t{src, 8, 64, 2, 72};
++    uint16_t got[128]{};
++    assert(vision_detail::stage_q8_0_bf16(t, got));
++    for (int row = 0; row < 2; ++row) {
++        float ref[64];
++        assert(dequant_row(8, src + row * 72, ref, 64));
++        for (int i = 0; i < 64; ++i) assert(got[row * 64 + i] == strata::glimmer::f32_to_bf16_rne(ref[i]));
++    }
++    t.n_in = 63;
++    assert(!vision_detail::stage_q8_0_bf16(t, got));
++    t.n_in = 64;
++    t.row_bytes = 67;
++    assert(!vision_detail::stage_q8_0_bf16(t, got));
++    t.row_bytes = 72;
++    src[35] = 0x7c;
++    assert(!vision_detail::stage_q8_0_bf16(t, got));
++}
++
+ } // namespace
+ 
+ int main(int argc, char** argv) {
++    check_q8_staging();
+     fs::path dump_dir;
+     for (int i = 1; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--dump-ref") == 0 && i + 1 < argc) {

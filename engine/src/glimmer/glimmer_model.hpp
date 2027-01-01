@@ -269,6 +269,17 @@ public:
         }
     }
 
+    void release_gpu_alloc(int dev, void* ptr, size_t bytes) {
+        auto& vec = (dev == 0) ? allocs_dev0_ : allocs_dev1_;
+        const auto it = std::find(vec.begin(), vec.end(), ptr);
+        if (it == vec.end() || ptr == nullptr) return;
+        vec.erase(it);
+        if (vram_bytes[dev] >= bytes) vram_bytes[dev] -= bytes;
+        else vram_bytes[dev] = 0;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        GLIMMER_CUDA_CHECK(cudaFree(ptr));
+    }
+
     float probe_nvfp4_scale(const GgufReader& gm, const std::string& weight_name) const {
         std::vector<std::string> candidates;
         candidates.push_back(weight_name + ".scale");
